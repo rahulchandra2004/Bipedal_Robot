@@ -8,6 +8,20 @@
             solver="Newton"
             iterations="100"/>
 
+    <default>
+        <!-- Realistic joint damping (2.0 N*s/rad) and rotor armature (0.06 kg*m^2) -->
+        <joint damping="2.0"
+               armature="0.06"
+               limited="true"/>
+
+        <!-- Contact compliance: tuned solref and solimp to eliminate rigid-body heel-slap impulse spikes -->
+        <geom friction="1.2 0.10 0.005"
+              solref="0.015 1"
+              solimp="0.9 0.95 0.001 0.5 2"/>
+
+        <motor ctrllimited="true"
+               ctrlrange="-1 1"/>
+    </default>
 
     <asset>
         <texture name="grid" type="2d" builtin="checker" rgb1=".1 .2 .3" rgb2=".2 .3 .4" width="300" height="300"/>
@@ -279,5 +293,47 @@
 
         </body>
     </worldbody>
+
+    <!-- ========================================================== -->
+    <!-- ACTUATORS: Realistic Peak Humanoid Torque Ratings (Nm)     -->
+    <!-- Yaw: 80, Hip Roll: 160, Hip Pitch: 220, Knee Pitch: 240,   -->
+    <!-- Ankle Pitch: 160, Ankle Roll: 120                          -->
+    <!-- ========================================================== -->
+    <actuator>
+        <motor joint="left_hip_yaw" gear="80"/>
+        <motor joint="left_hip_roll" gear="160"/>
+        <motor joint="left_hip_pitch" gear="220"/>
+        <motor joint="left_knee_pitch" gear="240"/>
+        <motor joint="left_ankle_pitch" gear="160"/>
+        <motor joint="left_ankle_roll" gear="120"/>
+
+        <motor joint="right_hip_yaw" gear="80"/>
+        <motor joint="right_hip_roll" gear="160"/>
+        <motor joint="right_hip_pitch" gear="220"/>
+        <motor joint="right_knee_pitch" gear="240"/>
+        <motor joint="right_ankle_pitch" gear="160"/>
+        <motor joint="right_ankle_roll" gear="120"/>
+    </actuator>
+
+    <sensor>
+        <gyro name="imu_gyro" site="imu_site"/>
+        <accelerometer name="imu_accel" site="imu_site"/>
+        <framequat name="imu_quat" objtype="site" objname="imu_site"/>
+    </sensor>
+
+    <contact>
+        <exclude body1="torso" body2="left_hip_yaw_link"/>
+        <exclude body1="torso" body2="left_hip_roll_link"/>
+        <exclude body1="torso" body2="right_hip_yaw_link"/>
+        <exclude body1="torso" body2="right_hip_roll_link"/>
+        <exclude body1="left_thigh_link" body2="left_shin_link"/>
+        <exclude body1="right_thigh_link" body2="right_shin_link"/>
+        <exclude body1="left_shin_link" body2="left_ankle_pitch_link"/>
+        <exclude body1="left_shin_link" body2="left_foot_link"/>
+        <exclude body1="right_shin_link" body2="right_ankle_pitch_link"/>
+        <exclude body1="right_shin_link" body2="right_foot_link"/>
+        <exclude body1="left_ankle_pitch_link" body2="left_foot_link"/>
+        <exclude body1="right_ankle_pitch_link" body2="right_foot_link"/>
+    </contact>
 
 </mujoco>
