@@ -130,8 +130,63 @@ def check_com_margin(side):
     else:
         return 0.05 - local_y
 
-
+# ==========================================================
+# BIOMIMETIC SINGLE-LEG MANIFOLD (Shape-Preserving PCHIP)
+# ==========================================================
+# Parameterized over phase phi in [0, 2*pi)
+# Calibrated to human normative kinematic corridor (Winter / OpenSim)
+# PCHIP strictly eliminates cubic spline ringing/overshoot while maintaining C1 continuity.
 angle = 0.15
+
+psi_nodes = np.array([0.0, 0.11, 0.19, 0.32, 0.44, 0.52, 0.62, 0.72, 0.85, 1.0])
+phi_nodes = psi_nodes * 2.0 * np.pi
+
+# Calibrated human-normative joint angle trajectory nodes (Winter / OpenSim)
+# Hip pitch: mild late-stance extension (+0.08 rad / -4.6 deg) to swing peak flexion (-0.76 rad / +43.5 deg)
+hip_nodes = np.array([-0.15, -0.15, -0.12, 0.04, 0.08, 0.08, -0.76, -0.58, -0.35, -0.15])
+# Knee pitch: loading response flexion (0.32 rad / 18.3 deg), mid-stance extension (0.14 rad / 8.0 deg), swing peak (1.22 rad / 69.6 deg)
+knee_nodes = np.array([0.28, 0.32, 0.28, 0.18, 0.14, 0.14, 1.22, 0.28, 0.26, 0.28])
+# Ankle pitch: mid-stance dorsiflexion (-0.24 rad), active late-stance push-off burst (-0.10 rad), swing clearance (-0.28 rad)
+ankle_nodes = np.array([-0.15, -0.15, -0.18, -0.24, -0.10, -0.28, -0.20, 0.10, 0.00, -0.15])
+
+# Periodic padding ensures exact C1 continuity (theta(0)=theta(2*pi), theta_dot(0)=theta_dot(2*pi))
+# strictly eliminating wrap-boundary derivative jumps and sagittal trajectory cusps/figure-8 crossovers
+phi_ext = np.concatenate([phi_nodes[:-1] - 2.0 * np.pi, phi_nodes, phi_nodes[1:] + 2.0 * np.pi])
+hip_ext = np.concatenate([hip_nodes[:-1], hip_nodes, hip_nodes[1:]])
+knee_ext = np.concatenate([knee_nodes[:-1], knee_nodes, knee_nodes[1:]])
+ankle_ext = np.concatenate([ankle_nodes[:-1], ankle_nodes, ankle_nodes[1:]])
+
+pchip_hip = PchipInterpolator(phi_ext, hip_ext)
+pchip_knee = PchipInterpolator(phi_ext, knee_ext)
+pchip_ankle = PchipInterpolator(phi_ext, ankle_ext)
+
+def smooth_roll(phi):
+    psi = (phi / (2.0 * np.pi)) % 1.0
+    if psi < 0.25:
+        return -angle
+    elif psi < 0.50:
+        u = (psi - 0.25) / 0.25
+        return -angle * np.cos(np.pi * u)
+    elif psi < 0.75:
+        return angle
+    else:
+        u = (psi - 0.75) / 0.25
+        return angle * np.cos(np.pi * u)
+
+def leg_manifold(phi):
+    phi_wrap = phi % (2.0 * np.pi)
+    roll = smooth_roll(phi_wrap)
+    ankle_roll = -roll
+    return {
+        'hip_pitch': float(pchip_hip(phi_wrap)),
+        'knee_pitch': float(pchip_knee(phi_wrap)),
+        'ankle_pitch': float(pchip_ankle(phi_wrap)),
+        'hip_roll': roll,
+        'ankle_roll': ankle_roll,
+        'hip_yaw': 0.0
+    }
+
+
 t_stand, t_shift = 1.0, 2.2
 t_cycle = 2.68
 freq = 1.0 / t_cycle
@@ -154,7 +209,16 @@ while data.time < 25.0:
         alpha = 0.5 * (1.0 - np.cos(np.pi * t / t_stand))
         target_pose = {jn: (1.0 - alpha) * sit[jn] + alpha * stand[jn] for jn in joint_names}
     elif t < t_shift:
-        target_pose = dict(stand)
+        u = (t - t_stand) / (t_shift - t_stand)
+        alpha = 0.5 * (1.0 - np.cos(np.pi * u))
+        target_pose = {}
+        for jn in joint_names:
+            target_pose[jn] = stand[jn]
+        target_pose["left_hip_roll"] = -angle * alpha
+        target_pose["right_hip_roll"] = -angle * alpha
+        target_pose["left_ankle_roll"] = angle * alpha
+        target_pose["right_ankle_roll"] = angle * alpha
+        w_L, w_R = 1.0, 0.5
     else:
         psi_L = (phi_L / (2.0 * np.pi)) % 1.0
         
@@ -186,8 +250,28 @@ while data.time < 25.0:
             step_count += 2
         last_phase_L = phi_L
         
-        target_pose = dict(stand)
+        # Single-leg manifold evaluations
+        L_eval = leg_manifold(phi_L)
+        R_eval = leg_manifold(phi_R)
+        
+        # Bilateral symmetry with mirrored coronal roll & transverse yaw
+        target_pose = {
+            "left_hip_yaw": L_eval["hip_yaw"],
+            "left_hip_roll": L_eval["hip_roll"],
+            "left_hip_pitch": L_eval["hip_pitch"],
+            "left_knee_pitch": L_eval["knee_pitch"],
+            "left_ankle_pitch": L_eval["ankle_pitch"],
+            "left_ankle_roll": L_eval["ankle_roll"],
+            
+            "right_hip_yaw": -R_eval["hip_yaw"],
+            "right_hip_roll": -R_eval["hip_roll"],
+            "right_hip_pitch": R_eval["hip_pitch"],
+            "right_knee_pitch": R_eval["knee_pitch"],
+            "right_ankle_pitch": R_eval["ankle_pitch"],
+            "right_ankle_roll": -R_eval["ankle_roll"],
+        }
+        
     for aid, jn in enumerate(joint_names):
         jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)
-        data.ctrl[aid] = (1200.0 * (target_pose[jn] - data.qpos[model.jnt_qposadr[jid]]) - 120.0 * data.qvel[model.jnt_dofadr[jid]]) / model.actuator_gear[aid, 0]
+        data.ctrl[aid] = (1400.0 * (target_pose[jn] - data.qpos[model.jnt_qposadr[jid]]) - 140.0 * data.qvel[model.jnt_dofadr[jid]]) / model.actuator_gear[aid, 0]
     mujoco.mj_step(model, data)
