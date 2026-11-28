@@ -46,6 +46,26 @@ except ImportError:
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# Parse CLI arguments
+HEADLESS = False
+DURATION = 25.0
+OUTPUT_CSV = "telemetry_cpg_1.0.csv"
+
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == "--headless":
+        HEADLESS = True
+        if i + 1 < len(args) and not args[i+1].startswith("--"):
+            DURATION = float(args[i+1])
+            i += 1
+    elif args[i] == "--duration":
+        DURATION = float(args[i+1])
+        i += 1
+    elif args[i] == "--output":
+        OUTPUT_CSV = args[i+1]
+        i += 1
+    i += 1
 
 XML_PATH = os.path.join(SCRIPT_DIR, "biped.xml")
 if not os.path.exists(XML_PATH):
@@ -200,8 +220,53 @@ def stance_weight(phi):
         u = (psi - 0.88) / 0.12
         return 0.5 * (1.0 - np.cos(np.pi * u))
 
+# Soft C1 power & torque saturation
+PEAK_POWER = 500.0
+EPS = 0.05
 
-t_stand, t_shift = 1.0, 2.2
+def compute_soft_torque(desired_torque, cur_vel, gear):
+    omega = np.sqrt(cur_vel**2 + EPS**2)
+    pwr_torque_limit = PEAK_POWER / omega
+    max_tq = (gear * pwr_torque_limit) / np.sqrt(gear**2 + pwr_torque_limit**2)
+    return max_tq * np.tanh(desired_torque / max_tq)
+
+# Headless & Interactive Viewer Contexts
+class HeadlessViewer:
+    def __init__(self, m, d):
+        self.m, self.d = m, d
+        self.cam = type('Cam', (), {'lookat': [0,0,0], 'distance': 3.0, 'elevation': -15})()
+    def is_running(self):
+        return self.d.time < DURATION
+    def sync(self):
+        pass
+
+class HeadlessContext:
+    def __init__(self, m, d):
+        self.v = HeadlessViewer(m, d)
+    def __enter__(self):
+        return self.v
+    def __exit__(self, *args):
+        pass
+
+if HEADLESS or not HAS_VIEWER:
+    viewer_context = HeadlessContext(model, data)
+    HEADLESS = True
+else:
+    try:
+        viewer_context = mujoco.viewer.launch_passive(model, data)
+    except Exception as e:
+        print(f"[WARNING] Could not launch passive viewer ({e}). Falling back to headless simulation.")
+        HEADLESS = True
+        viewer_context = HeadlessContext(model, data)
+
+# ==========================================================
+# CPG SIMULATION EXECUTION
+# ==========================================================
+t_stand = 1.0
+t_shift = 2.2
+t_walk = 2.2
+
+# Gait Timing (Matched with FSM baseline)
 t_cycle = 2.68
 freq = 1.0 / t_cycle
 kappa = 6.0
@@ -213,105 +278,257 @@ dt = model.opt.timestep
 
 step_count = 0
 last_phase_L = phi_L
+fallen = False
+telemetry_data = []
 
-while data.time < 25.0:
-    t = data.time
-    quat = data.sensordata[quat_adr:quat_adr+4]
-    roll_imu, pitch_imu, raw_yaw = quat_to_euler(quat)
-    yaw_imu = update_yaw(raw_yaw)
-    if t < t_stand:
-        alpha = 0.5 * (1.0 - np.cos(np.pi * t / t_stand))
-        target_pose = {jn: (1.0 - alpha) * sit[jn] + alpha * stand[jn] for jn in joint_names}
-        w_L, w_R = 1.0, 1.0
-    elif t < t_shift:
-        u = (t - t_stand) / (t_shift - t_stand)
-        alpha = 0.5 * (1.0 - np.cos(np.pi * u))
-        target_pose = {}
-        for jn in joint_names:
-            target_pose[jn] = stand[jn]
-        target_pose["left_hip_roll"] = -angle * alpha
-        target_pose["right_hip_roll"] = -angle * alpha
-        target_pose["left_ankle_roll"] = angle * alpha
-        target_pose["right_ankle_roll"] = angle * alpha
-        w_L, w_R = 1.0, 0.5
-        
-    else:
-        psi_L = (phi_L / (2.0 * np.pi)) % 1.0
-        
-        # Smooth continuous sigmoid modulation of phase velocity during weight shift
-        w_trans_R = np.exp(-((psi_L - 0.45) / 0.08)**2)
-        d_wrap_L = min(abs(psi_L - 0.95), abs(psi_L + 1.0 - 0.95))
-        w_trans_L = np.exp(-(d_wrap_L / 0.08)**2)
-        
-        margin_R = check_com_margin('R')
-        margin_L = check_com_margin('L')
-        
-        mod_R = 0.20 + 0.80 / (1.0 + np.exp(-40.0 * margin_R))
-        mod_L = 0.20 + 0.80 / (1.0 + np.exp(-40.0 * margin_L))
-        
-        speed_mod = 1.0 - w_trans_R * (1.0 - mod_R) - w_trans_L * (1.0 - mod_L)
-        speed_mod = np.clip(speed_mod, 0.20, 1.0)
-        
-        torso_y = data.subtree_com[torso_body_id, 1]
-        com_fb = np.clip(torso_y * 1.5, -0.2, 0.2)
-        
-        # Coupled Kuramoto Phase Oscillators
-        dphi_L = speed_mod * (2.0 * np.pi * freq + kappa * np.sin(phi_R - phi_L - np.pi)) + k_com * com_fb
-        dphi_R = speed_mod * (2.0 * np.pi * freq + kappa * np.sin(phi_L - phi_R - np.pi)) - k_com * com_fb
-        
-        phi_L = (phi_L + dphi_L * dt) % (2.0 * np.pi)
-        phi_R = (phi_R + dphi_R * dt) % (2.0 * np.pi)
-        
-        if phi_L < last_phase_L:
-            step_count += 2
-        last_phase_L = phi_L
-        
-        # Single-leg manifold evaluations
-        L_eval = leg_manifold(phi_L)
-        R_eval = leg_manifold(phi_R)
-        
-        # Bilateral symmetry with mirrored coronal roll & transverse yaw
-        target_pose = {
-            "left_hip_yaw": L_eval["hip_yaw"],
-            "left_hip_roll": L_eval["hip_roll"],
-            "left_hip_pitch": L_eval["hip_pitch"],
-            "left_knee_pitch": L_eval["knee_pitch"],
-            "left_ankle_pitch": L_eval["ankle_pitch"],
-            "left_ankle_roll": L_eval["ankle_roll"],
+telemetry_headers = [
+    "time", "state", "mode", "torso_x", "torso_y", "torso_z", 
+    "torso_vx", "torso_vy", "torso_vz",
+    "torso_roll", "torso_pitch", "torso_yaw",
+    "torso_wx", "torso_wy", "torso_wz", "total_mech_power_w"
+]
+for jn in joint_names:
+    telemetry_headers.extend([f"{jn}_pos_rad", f"{jn}_vel_rpm", f"{jn}_torque_nm", f"{jn}_power_w"])
+
+step_counter = 0
+max_rpm_observed = 0.0
+max_torque_observed = 0.0
+max_power_observed = 0.0
+last_print = 0.0
+
+print(f"[INFO] Continuous CPG Locomotion Controller Initialized.")
+print(f"  Total Body Mass: {total_mass:.1f} kg (Realistic adult humanoid)")
+print(f"  Gait Cycle Period: {t_cycle:.2f}s (Frequency: {freq:.2f} Hz)")
+print(f"  Telemetry will be automatically saved to: {OUTPUT_CSV}")
+print("=" * 65)
+
+try:
+    with viewer_context as viewer:
+        if not HEADLESS:
+            viewer.cam.lookat[:] = [0, 0, 0.8]
+            viewer.cam.distance = 3.0
+            viewer.cam.elevation = -15
             
-            "right_hip_yaw": -R_eval["hip_yaw"],
-            "right_hip_roll": -R_eval["hip_roll"],
-            "right_hip_pitch": R_eval["hip_pitch"],
-            "right_knee_pitch": R_eval["knee_pitch"],
-            "right_ankle_pitch": R_eval["ankle_pitch"],
-            "right_ankle_roll": -R_eval["ankle_roll"],
-        }
+        while viewer.is_running():
+            step_start = time.time()
+            t = data.time
+            
+            quat = data.sensordata[quat_adr:quat_adr+4]
+            roll_imu, pitch_imu, raw_yaw = quat_to_euler(quat)
+            roll_rate = data.sensordata[gyro_adr]
+            pitch_rate = data.sensordata[gyro_adr + 1]
+            yaw_rate = data.sensordata[gyro_adr + 2]
+            yaw_imu = update_yaw(raw_yaw)
+            
+            if (abs(roll_imu) > 0.8 or abs(pitch_imu) > 0.8) and t > 1.2:
+                print(f"*** FALLEN at t={t:.2f}s! roll={roll_imu:.3f}, pitch={pitch_imu:.3f} ***")
+                fallen = True
+                break
+                
+            # Phase 1: Sit to Stand
+            if t < t_stand:
+                alpha = 0.5 * (1.0 - np.cos(np.pi * t / t_stand))
+                target_pose = {jn: (1.0 - alpha) * sit[jn] + alpha * stand[jn] for jn in joint_names}
+                w_L, w_R = 1.0, 1.0
+                
+            # Phase 2: Smooth Initial Lateral Weight Shift onto Left Foot
+            elif t < t_shift:
+                u = (t - t_stand) / (t_shift - t_stand)
+                alpha = 0.5 * (1.0 - np.cos(np.pi * u))
+                target_pose = {}
+                for jn in joint_names:
+                    target_pose[jn] = stand[jn]
+                target_pose["left_hip_roll"] = -angle * alpha
+                target_pose["right_hip_roll"] = -angle * alpha
+                target_pose["left_ankle_roll"] = angle * alpha
+                target_pose["right_ankle_roll"] = angle * alpha
+                w_L, w_R = 1.0, 0.5
+                
+            # Phase 3: Continuous Bio-Inspired Coupled CPG Walking
+            else:
+                psi_L = (phi_L / (2.0 * np.pi)) % 1.0
+                
+                # Smooth continuous sigmoid modulation of phase velocity during weight shift
+                w_trans_R = np.exp(-((psi_L - 0.45) / 0.08)**2)
+                d_wrap_L = min(abs(psi_L - 0.95), abs(psi_L + 1.0 - 0.95))
+                w_trans_L = np.exp(-(d_wrap_L / 0.08)**2)
+                
+                margin_R = check_com_margin('R')
+                margin_L = check_com_margin('L')
+                
+                mod_R = 0.20 + 0.80 / (1.0 + np.exp(-40.0 * margin_R))
+                mod_L = 0.20 + 0.80 / (1.0 + np.exp(-40.0 * margin_L))
+                
+                speed_mod = 1.0 - w_trans_R * (1.0 - mod_R) - w_trans_L * (1.0 - mod_L)
+                speed_mod = np.clip(speed_mod, 0.20, 1.0)
+                
+                torso_y = data.subtree_com[torso_body_id, 1]
+                com_fb = np.clip(torso_y * 1.5, -0.2, 0.2)
+                
+                # Coupled Kuramoto Phase Oscillators
+                dphi_L = speed_mod * (2.0 * np.pi * freq + kappa * np.sin(phi_R - phi_L - np.pi)) + k_com * com_fb
+                dphi_R = speed_mod * (2.0 * np.pi * freq + kappa * np.sin(phi_L - phi_R - np.pi)) - k_com * com_fb
+                
+                phi_L = (phi_L + dphi_L * dt) % (2.0 * np.pi)
+                phi_R = (phi_R + dphi_R * dt) % (2.0 * np.pi)
+                
+                if phi_L < last_phase_L:
+                    step_count += 2
+                last_phase_L = phi_L
+                
+                # Single-leg manifold evaluations
+                L_eval = leg_manifold(phi_L)
+                R_eval = leg_manifold(phi_R)
+                
+                # Bilateral symmetry with mirrored coronal roll & transverse yaw
+                target_pose = {
+                    "left_hip_yaw": L_eval["hip_yaw"],
+                    "left_hip_roll": L_eval["hip_roll"],
+                    "left_hip_pitch": L_eval["hip_pitch"],
+                    "left_knee_pitch": L_eval["knee_pitch"],
+                    "left_ankle_pitch": L_eval["ankle_pitch"],
+                    "left_ankle_roll": L_eval["ankle_roll"],
+                    
+                    "right_hip_yaw": -R_eval["hip_yaw"],
+                    "right_hip_roll": -R_eval["hip_roll"],
+                    "right_hip_pitch": R_eval["hip_pitch"],
+                    "right_knee_pitch": R_eval["knee_pitch"],
+                    "right_ankle_pitch": R_eval["ankle_pitch"],
+                    "right_ankle_roll": -R_eval["ankle_roll"],
+                }
+                
+                # Truly C1 smooth stance weighting (no if/else switches)
+                w_L = stance_weight(phi_L)
+                w_R = stance_weight(phi_R)
+                
+                # Postural Balance Feedback (High-damping vestibular equilibrium)
+                target_pitch = 0.048
+                pitch_err = pitch_imu - target_pitch
+                pitch_corr = np.clip(0.50 * pitch_err + 0.16 * pitch_rate, -0.10, 0.10)
+                roll_corr = np.clip(-0.30 * roll_imu - 0.06 * roll_rate, -0.06, 0.06)
+                
+                vx = data.qvel[0]
+                pitch_step_adj = np.clip(-0.06 * (vx - 0.30), -0.05, 0.05)
+                yaw_corr = np.clip(+0.5 * yaw_imu + 0.05 * yaw_rate, -0.08, 0.08)
+                
+                # Scale posture balance continuously by stance/swing weight
+                target_pose["left_ankle_pitch"] += w_L * pitch_corr
+                target_pose["left_hip_pitch"] += w_L * (0.40 * pitch_corr) + (1.0 - w_L) * pitch_step_adj
+                target_pose["left_hip_yaw"] += w_L * yaw_corr
+                target_pose["left_hip_roll"] += roll_corr
+                
+                target_pose["right_ankle_pitch"] += w_R * pitch_corr
+                target_pose["right_hip_pitch"] += w_R * (0.40 * pitch_corr) + (1.0 - w_R) * pitch_step_adj
+                target_pose["right_hip_yaw"] += w_R * yaw_corr
+                target_pose["right_hip_roll"] += roll_corr
+
+            # Impedance control & soft torque saturation
+            step_joint_rpms = []
+            step_joint_torques = []
+            step_joint_powers = []
+            total_step_mech_power = 0.0
+            
+            for aid, jn in enumerate(joint_names):
+                jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)
+                cur_pos = data.qpos[model.jnt_qposadr[jid]]
+                cur_vel = data.qvel[model.jnt_dofadr[jid]]
+                tar_pos = target_pose[jn]
+                gear = model.actuator_gear[aid, 0]
+                
+                w_st = w_L if "left" in jn else w_R
+                
+                if "yaw" in jn: kp, kd = 600.0, 40.0
+                elif "hip_roll" in jn: kp, kd = 2800.0 * (0.8 + 0.4 * w_st), 380.0
+                elif "hip_pitch" in jn: kp, kd = 2400.0 * (0.8 + 0.4 * w_st), 220.0
+                elif "knee" in jn: kp, kd = 3000.0 * (0.8 + 0.4 * w_st), 260.0
+                elif "ankle_pitch" in jn:
+                    kp = 400.0 + 1400.0 * w_st
+                    kd = 35.0 + 165.0 * w_st
+                elif "ankle_roll" in jn: kp, kd = 1800.0, 200.0
+                else: kp, kd = 100.0, 10.0
+                
+                desired_torque = kp * (tar_pos - cur_pos) - kd * cur_vel
+                torque = compute_soft_torque(desired_torque, cur_vel, gear)
+                data.ctrl[aid] = torque / gear
+                
+                rpm = cur_vel * 60.0 / (2.0 * math.pi)
+                actual_torque = data.ctrl[aid] * gear
+                power_w = actual_torque * cur_vel
+                total_step_mech_power += abs(power_w)
+                
+                step_joint_rpms.append(rpm)
+                step_joint_torques.append(actual_torque)
+                step_joint_powers.append(power_w)
+                
+                if abs(rpm) > max_rpm_observed: max_rpm_observed = abs(rpm)
+                if abs(actual_torque) > max_torque_observed: max_torque_observed = abs(actual_torque)
+                if abs(power_w) > max_power_observed: max_power_observed = abs(power_w)
+                
+            mujoco.mj_step(model, data)
+            
+            # High-rate 500 Hz Telemetry logging (every 2 simulation steps)
+            if step_counter % 2 == 0:
+                vx, vy, vz = data.qvel[0:3]
+                wx, wy, wz = data.qvel[3:6]
+                mode_str = "forward" if t >= t_walk else "idle"
+                state_val = 1 if t >= t_walk else 0
+                row = [
+                    t, state_val, mode_str,
+                    data.xpos[torso_body_id, 0], data.xpos[torso_body_id, 1], data.xpos[torso_body_id, 2],
+                    vx, vy, vz,
+                    roll_imu, pitch_imu, yaw_imu,
+                    wx, wy, wz,
+                    total_step_mech_power
+                ]
+                for aid, jn in enumerate(joint_names):
+                    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)
+                    pos = data.qpos[model.jnt_qposadr[jid]]
+                    rpm = step_joint_rpms[aid]
+                    act_tq = step_joint_torques[aid]
+                    pwr = step_joint_powers[aid]
+                    row.extend([pos, rpm, act_tq, pwr])
+                telemetry_data.append(row)
+                
+            step_counter += 1
+            
+            if not HEADLESS:
+                torso_pos = data.xpos[torso_body_id]
+                viewer.cam.lookat[0] = torso_pos[0]
+                viewer.cam.lookat[1] = torso_pos[1]
+                viewer.cam.lookat[2] = torso_pos[2] - 0.2
+                viewer.sync()
+                remaining = (model.opt.timestep / 1.0) - (time.time() - step_start)
+                if remaining > 0:
+                    time.sleep(remaining)
+                    
+            if t - last_print >= 2.0:
+                torso_x = data.xpos[torso_body_id, 0]
+                print(f"  t={t:.1f}s  torso_x={torso_x:.2f}m  steps={step_count}  roll={roll_imu:.3f}  pitch={pitch_imu:.3f}")
+                last_print = t
+
+except KeyboardInterrupt:
+    print("\n[INFO] Simulation interrupted by user (Ctrl+C). Saving telemetry...")
+
+finally:
+    print("=" * 65)
+    if telemetry_data:
+        df_cpg = pd.DataFrame(telemetry_data, columns=telemetry_headers)
+        df_cpg.to_csv(OUTPUT_CSV, index=False)
+        print(f"Successfully saved {len(telemetry_data)} telemetry records to {OUTPUT_CSV}.")
+        if "CPG" not in OUTPUT_CSV and os.path.exists("CPG"):
+            try:
+                shutil.copy(OUTPUT_CSV, os.path.join("CPG", os.path.basename(OUTPUT_CSV)))
+            except Exception:
+                pass
+    else:
+        print("No telemetry data recorded to save.")
         
-        # Truly C1 smooth stance weighting (no if/else switches)
-        w_L = stance_weight(phi_L)
-        w_R = stance_weight(phi_R)
-        
-    for aid, jn in enumerate(joint_names):
-        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)
-        cur_pos = data.qpos[model.jnt_qposadr[jid]]
-        cur_vel = data.qvel[model.jnt_dofadr[jid]]
-        tar_pos = target_pose[jn]
-        gear = model.actuator_gear[aid, 0]
-        
-        w_st = w_L if "left" in jn else w_R
-        
-        if "yaw" in jn: kp, kd = 600.0, 40.0
-        elif "hip_roll" in jn: kp, kd = 2800.0 * (0.8 + 0.4 * w_st), 380.0
-        elif "hip_pitch" in jn: kp, kd = 2400.0 * (0.8 + 0.4 * w_st), 220.0
-        elif "knee" in jn: kp, kd = 3000.0 * (0.8 + 0.4 * w_st), 260.0
-        elif "ankle_pitch" in jn:
-            kp = 400.0 + 1400.0 * w_st
-            kd = 35.0 + 165.0 * w_st
-        elif "ankle_roll" in jn: kp, kd = 1800.0, 200.0
-        else: kp, kd = 100.0, 10.0
-        
-        desired_torque = kp * (tar_pos - cur_pos) - kd * cur_vel
-        torque = np.clip(desired_torque, -gear, gear)
-        data.ctrl[aid] = torque / gear
-        data.ctrl[aid] = torque / gear
-    mujoco.mj_step(model, data)
+    print(f"Summary Statistics:")
+    print(f"  - Robot Mass:           {total_mass:.1f} kg (Realistic Human)")
+    print(f"  - Peak Joint RPM:       {max_rpm_observed:.1f} RPM (Limit: ~60 RPM)")
+    print(f"  - Peak Joint Torque:    {max_torque_observed:.1f} Nm (Limit: 240 Nm)")
+    print(f"  - Peak Actuator Power:  {max_power_observed:.1f} W (Limit: 500 W)")
+    print(f"  - Total Steps Walked:   {step_count}")
+    print(f"  - Forward Displacement: {data.xpos[torso_body_id, 0]:.2f} m")
+    print(f"  - Fallen:               {fallen}")
+    print("=" * 65)
