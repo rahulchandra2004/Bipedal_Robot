@@ -186,6 +186,20 @@ def leg_manifold(phi):
         'hip_yaw': 0.0
     }
 
+# Truly C1 smooth stance weighting function w(phi) in [0, 1]
+def stance_weight(phi):
+    psi = (phi / (2.0 * np.pi)) % 1.0
+    if psi >= 0.0 and psi <= 0.45:
+        return 1.0
+    elif psi > 0.45 and psi < 0.58:
+        u = (psi - 0.45) / 0.13
+        return 0.5 * (1.0 + np.cos(np.pi * u))
+    elif psi >= 0.58 and psi <= 0.88:
+        return 0.0
+    else:
+        u = (psi - 0.88) / 0.12
+        return 0.5 * (1.0 - np.cos(np.pi * u))
+
 
 t_stand, t_shift = 1.0, 2.2
 t_cycle = 2.68
@@ -208,6 +222,7 @@ while data.time < 25.0:
     if t < t_stand:
         alpha = 0.5 * (1.0 - np.cos(np.pi * t / t_stand))
         target_pose = {jn: (1.0 - alpha) * sit[jn] + alpha * stand[jn] for jn in joint_names}
+        w_L, w_R = 1.0, 1.0
     elif t < t_shift:
         u = (t - t_stand) / (t_shift - t_stand)
         alpha = 0.5 * (1.0 - np.cos(np.pi * u))
@@ -219,6 +234,7 @@ while data.time < 25.0:
         target_pose["left_ankle_roll"] = angle * alpha
         target_pose["right_ankle_roll"] = angle * alpha
         w_L, w_R = 1.0, 0.5
+        
     else:
         psi_L = (phi_L / (2.0 * np.pi)) % 1.0
         
@@ -271,7 +287,31 @@ while data.time < 25.0:
             "right_ankle_roll": -R_eval["ankle_roll"],
         }
         
+        # Truly C1 smooth stance weighting (no if/else switches)
+        w_L = stance_weight(phi_L)
+        w_R = stance_weight(phi_R)
+        
     for aid, jn in enumerate(joint_names):
         jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)
-        data.ctrl[aid] = (1400.0 * (target_pose[jn] - data.qpos[model.jnt_qposadr[jid]]) - 140.0 * data.qvel[model.jnt_dofadr[jid]]) / model.actuator_gear[aid, 0]
+        cur_pos = data.qpos[model.jnt_qposadr[jid]]
+        cur_vel = data.qvel[model.jnt_dofadr[jid]]
+        tar_pos = target_pose[jn]
+        gear = model.actuator_gear[aid, 0]
+        
+        w_st = w_L if "left" in jn else w_R
+        
+        if "yaw" in jn: kp, kd = 600.0, 40.0
+        elif "hip_roll" in jn: kp, kd = 2800.0 * (0.8 + 0.4 * w_st), 380.0
+        elif "hip_pitch" in jn: kp, kd = 2400.0 * (0.8 + 0.4 * w_st), 220.0
+        elif "knee" in jn: kp, kd = 3000.0 * (0.8 + 0.4 * w_st), 260.0
+        elif "ankle_pitch" in jn:
+            kp = 400.0 + 1400.0 * w_st
+            kd = 35.0 + 165.0 * w_st
+        elif "ankle_roll" in jn: kp, kd = 1800.0, 200.0
+        else: kp, kd = 100.0, 10.0
+        
+        desired_torque = kp * (tar_pos - cur_pos) - kd * cur_vel
+        torque = np.clip(desired_torque, -gear, gear)
+        data.ctrl[aid] = torque / gear
+        data.ctrl[aid] = torque / gear
     mujoco.mj_step(model, data)
