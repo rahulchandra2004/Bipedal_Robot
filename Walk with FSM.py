@@ -38,6 +38,8 @@ except ImportError:
 
 
 HEADLESS = True
+walk_mode = 'forward'
+key_up = True
 # LOAD MODEL
 # ==========================================================
 xml_candidates = ["biped.xml", os.path.join(os.path.dirname(os.path.abspath(__file__)), "biped.xml"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "biped.xml")]
@@ -155,8 +157,70 @@ MIN_DURATIONS = {
     99: 999,    # fallen
 }
 
-# ==========================================
 
+# HELPERS
+# ==========================================
+def quat_to_euler(q):
+    w, x, y, z = q
+    sinr_cosp = 2 * (w * x + y * z)
+    cosr_cosp = 1 - 2 * (x * x + y * y)
+    roll = np.arctan2(sinr_cosp, cosr_cosp)
+    sinp = 2 * (w * y - z * x)
+    if abs(sinp) >= 1:
+        pitch = np.copysign(np.pi / 2, sinp)
+    else:
+        pitch = np.arcsin(sinp)
+    siny_cosp = 2 * (w * z + x * y)
+    cosy_cosp = 1 - 2 * (y * y + z * z)
+    yaw = np.arctan2(siny_cosp, cosy_cosp)
+    return roll, pitch, yaw
+
+def get_imu_data():
+    sensor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "imu_quat")
+    adr = model.sensor_adr[sensor_id]
+    quat = data.sensordata[adr:adr+4]
+    return quat_to_euler(quat)
+
+unwrapped_yaw = 0.0
+last_raw_yaw = None
+
+def update_yaw():
+    global unwrapped_yaw, last_raw_yaw
+    _, _, raw_yaw = get_imu_data()
+    if last_raw_yaw is None:
+        last_raw_yaw = raw_yaw
+        unwrapped_yaw = raw_yaw
+        return
+    diff = raw_yaw - last_raw_yaw
+    if diff > np.pi: diff -= 2*np.pi
+    elif diff < -np.pi: diff += 2*np.pi
+    unwrapped_yaw += diff
+    last_raw_yaw = raw_yaw
+
+def check_com_over_foot(side, threshold=0.05):
+    torso_id = get_body_id("torso")
+    com_pos = data.subtree_com[torso_id]
+    if side == 'L':
+        foot_pos = data.geom("left_foot").xpos
+    else:
+        foot_pos = data.geom("right_foot").xpos
+        
+    dx = com_pos[0] - foot_pos[0]
+    dy = com_pos[1] - foot_pos[1]
+    
+    yaw = unwrapped_yaw
+    local_y = -dx * np.sin(yaw) + dy * np.cos(yaw)
+
+    if side == 'L':
+        return local_y > -threshold
+    else:
+        return local_y < threshold
+
+def is_fallen():
+    roll, pitch, _ = get_imu_data()
+    return abs(roll) > 0.8 or abs(pitch) > 0.8
+
+# ==========================================
 # POSE LOOKUP
 # ==========================================
 def get_forward_poses(st):
@@ -192,31 +256,163 @@ def apply_sitting_pose():
 apply_sitting_pose()
 
 # ==========================================
+# PD GAINS (Tuned for 70.8 kg Humanoid Dynamics)
+# ==========================================
+KP = {"yaw": 1000, "roll": 2800, "hip": 2400, "knee": 3000, "ankle_pitch": 1800, "ankle_roll": 1800}
+KD = {"yaw": 60, "roll": 380, "hip": 220, "knee": 260, "ankle_pitch": 200, "ankle_roll": 200}
 
-def run_skeleton():
-    global state, state_start, step_count
-    current_p1, current_p2, old_state = sit, sit, -1
-    while data.time < 5.0:
-        elapsed = data.time
-        state_elapsed = elapsed - state_start
-        min_dur = MIN_DURATIONS.get(state, 1.0)
-        if state_elapsed >= min_dur and state not in [10, 99]:
-            state = {0: 1, 1: 2, 2: 3, 3: 4, 4: 50, 50: 51, 51: 6, 6: 7, 7: 80, 80: 81, 81: 3}.get(state, 10)
-        if state != old_state:
-            state_start = elapsed
-            current_p1 = current_p2
+def get_gains(name):
+    if "yaw" in name: return 50.0, 5.0
+    if "hip_roll" in name: return KP["roll"], KD["roll"]
+    if "hip_pitch" in name: return KP["hip"], KD["hip"]
+    if "knee" in name: return KP["knee"], KD["knee"]
+    if "ankle_pitch" in name:
+        if walk_mode == "forward":
+            if "left" in name and state in [50, 51, 6]:
+                return 400, 35
+            if "right" in name and state in [80, 81, 3]:
+                return 400, 35
+        return KP["ankle_pitch"], KD["ankle_pitch"]
+    if "ankle_roll" in name: return KP["ankle_roll"], KD["ankle_roll"]
+    return 100, 10
+
+
+current_p1 = sit
+current_p2 = sit
+old_state = -1
+while data.time < 25.0:
+    update_yaw()
+    elapsed = data.time
+    state_elapsed = elapsed - state_start
+    min_dur = MIN_DURATIONS.get(state, 1.0)
+    if state == 10:
+        walk_mode = 'forward'
+        state = 2
+    if state >= 2 and state not in [90, 91, 99] and is_fallen():
+        state = 99
+    can_transition = state_elapsed >= min_dur
+    com_threshold = 0.05
+    
+    if state == 2 and can_transition:
+        if not check_com_over_foot('L', com_threshold):
+            can_transition = False
+            if state_elapsed > min_dur + 3.0: can_transition = True
+    elif state == 51 and can_transition:
+        if not check_com_over_foot('R', com_threshold):
+            can_transition = False
+            if state_elapsed > min_dur + 3.0: can_transition = True
+    elif state == 81 and can_transition:
+        if not check_com_over_foot('L', com_threshold):
+            can_transition = False
+            if state_elapsed > min_dur + 3.0: can_transition = True
+
+    if can_transition and state not in [10, 99]:
+        if state == 0: state = 1
+        elif state == 1:
+            state = 10
+            walk_mode = "idle"
+        elif state == 2: state = 3
+        elif state == 3: state = 4
+        elif state == 4:
+            state = 50
+            step_count += 1
+        elif state == 50: state = 51
+        elif state == 51:
+            state = 6 if (walk_mode == "forward" and key_up) else 90
+        elif state == 6: state = 7
+        elif state == 7:
+            state = 80
+            step_count += 1
+        elif state == 80: state = 81
+        elif state == 81:
+            state = 3 if (walk_mode == "forward" and key_up) else 91
+        elif state in [90, 91]:
+            state = 10
+            walk_mode = "idle"
+            step_count = 0
+
+    if state != old_state:
+        state_start = elapsed
+        if old_state != -1 and state not in [10, 90, 91]:
+            if state == 2:
+                print(f"  t={elapsed:.1f}s  IDLE->WALK_{walk_mode.upper()}")
+            else:
+                print(f"  t={elapsed:.1f}s  {old_state}->{state}  mode={walk_mode}  steps={step_count}")
+        elif state in [90, 91]:
+            print(f"  t={elapsed:.1f}s  SETTLING")
+        elif state == 10 and old_state != -1 and old_state != 1:
+            print(f"  t={elapsed:.1f}s  IDLE (stopped walking)")
+            
+        current_p1 = current_p2
+        if state != 99:
             _, current_p2 = get_poses_for_state(state)
-            old_state = state
-        u = float(np.clip(state_elapsed / max(min_dur, 1e-3), 0.0, 1.0))
-        alpha = 3.0 * u**2 - 2.0 * u**3
-        target_pose = {jn: (1.0 - alpha) * current_p1[jn] + alpha * current_p2[jn] for jn in joint_names}
-        for aid, jn in enumerate(joint_names):
-            jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)
-            err = target_pose[jn] - data.qpos[model.jnt_qposadr[jid]]
-            vel = data.qvel[model.jnt_dofadr[jid]]
-            gear = model.actuator_gear[aid, 0]
-            data.ctrl[aid] = np.clip(1800.0 * err - 150.0 * vel, -gear, gear) / gear
-        mujoco.mj_step(model, data)
+        old_state = state
 
-if __name__ == '__main__':
-    run_skeleton()
+    # Compute target pose
+    if state == 99:
+        p1, p2 = stand, stand
+        alpha = 1.0
+    else:
+        p1 = current_p1
+        p2 = current_p2
+        alpha = float(np.clip(state_elapsed / min_dur, 0.0, 1.0))
+        alpha = 3 * alpha**2 - 2 * alpha**3
+
+    target_pose = {}
+    for jn in joint_names:
+        target_pose[jn] = (1.0 - alpha) * p1[jn] + alpha * p2[jn]
+
+    # Active Balance & Step Regulation
+    vx, vy = data.qvel[0], data.qvel[1]
+    roll_imu, pitch_imu, _ = get_imu_data()
+    gyro_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "imu_gyro")
+    gyro_adr = model.sensor_adr[gyro_id]
+    pitch_rate = data.sensordata[gyro_adr + 1]
+    roll_rate = data.sensordata[gyro_adr]
+    yaw_rate = data.sensordata[gyro_adr + 2]
+    
+    # Forward pitch regulation targeting +0.055 rad (steady forward lean)
+    target_pitch = 0.055
+    pitch_err = pitch_imu - target_pitch
+    pitch_corr = 0.30 * pitch_err + 0.045 * pitch_rate
+    pitch_corr = np.clip(pitch_corr, -0.10, 0.10)
+    
+    # Active coronal roll PD stabilization on both hips
+    roll_corr = -0.30 * roll_imu - 0.06 * roll_rate
+    roll_corr = np.clip(roll_corr, -0.06, 0.06)
+    
+    # Forward step adjustment based on forward velocity
+    pitch_step_adj = np.clip(-0.06 * (vx - 0.30), -0.05, 0.05)
+    
+    # Active yaw heading correction
+    yaw_corr = np.clip(+0.5 * unwrapped_yaw + 0.05 * yaw_rate, -0.08, 0.08)
+    
+    if state in [3, 4, 50, 51]:
+        target_pose["left_ankle_pitch"] += pitch_corr
+        target_pose["left_hip_pitch"] += 0.40 * pitch_corr
+        target_pose["left_hip_roll"] += roll_corr
+        target_pose["left_hip_yaw"] += yaw_corr
+        if state in [3, 4]:
+            target_pose["right_hip_pitch"] += pitch_step_adj
+        elif state in [50, 51]:
+            target_pose["right_hip_roll"] += roll_corr
+    elif state in [6, 7, 80, 81]:
+        target_pose["right_ankle_pitch"] += pitch_corr
+        target_pose["right_hip_pitch"] += 0.40 * pitch_corr
+        target_pose["right_hip_roll"] += roll_corr
+        target_pose["right_hip_yaw"] += yaw_corr
+        if state in [6, 7]:
+            target_pose["left_hip_pitch"] += pitch_step_adj
+        elif state in [80, 81]:
+            target_pose["left_hip_roll"] += roll_corr
+
+    # Control loop with real-world power & torque envelope
+    for aid, jn in enumerate(joint_names):
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)
+        cur_pos = data.qpos[model.jnt_qposadr[jid]]
+        cur_vel = data.qvel[model.jnt_dofadr[jid]]
+        kp, kd = get_gains(jn)
+        gear = model.actuator_gear[aid, 0]
+        torque = np.clip(kp * (target_pose[jn] - cur_pos) - kd * cur_vel, -gear, gear)
+        data.ctrl[aid] = torque / gear
+    mujoco.mj_step(model, data)
