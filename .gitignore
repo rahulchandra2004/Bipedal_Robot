@@ -1,0 +1,43 @@
+# Python / OS / IDE artifacts
+__pycache__/
+*.pyc
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Unpublished manuscripts, reports, slides, and LaTeX build artifacts
+paper/
+*.pdf
+*.tex
+*.bib
+*.pptx
+*.docx
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.toc
+*.synctex.gz
+
+# Heavy simulation telemetry logs, videos, and exported graphics
+*.csv
+logs/
+*.mp4
+*.avi
+*.png
+*.svg
+
+# Local duplicate/backup folders and scratch files
+backup/
+FSM/
+CPG/
+biped_original_backup.xml
+main.txt
+scratch_check.py
+Graphs/benchmark_metrics.json
