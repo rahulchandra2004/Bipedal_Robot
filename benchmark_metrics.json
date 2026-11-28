@@ -1,0 +1,74 @@
+{
+    "metadata": {
+        "steady_state_window_s": [
+            5.0,
+            25.0
+        ],
+        "humanoid_mass_kg": 70.8,
+        "sampling_rate_hz": 500.0
+    },
+    "spatiotemporal": {
+        "speed_mps": {
+            "fsm": 0.152,
+            "cpg": 0.15
+        },
+        "cadence_spm": {
+            "fsm": 42.0,
+            "cpg": 36.0
+        },
+        "stride_length_m": {
+            "fsm": 0.433,
+            "cpg": 0.499
+        }
+    },
+    "cyclogram_kinematics": {
+        "rmse_deg": {
+            "fsm": 5.61,
+            "cpg": 5.73
+        },
+        "corridor_percent": {
+            "fsm": 72.0,
+            "cpg": 72.0
+        }
+    },
+    "energetics_and_power": {
+        "parasitic_work_j": {
+            "fsm": 128.54,
+            "cpg": 14.9
+        },
+        "parasitic_reduction_pct": 88.4,
+        "peak_push_off_power_w": {
+            "fsm": 1.8,
+            "cpg": 36.0
+        },
+        "cost_of_transport": {
+            "fsm": 2.97,
+            "cpg": 1.62
+        },
+        "cot_reduction_pct": 45.5
+    },
+    "postural_stability": {
+        "vestibular_pitch_std_rad": {
+            "fsm": 0.028,
+            "cpg": 0.0174
+        },
+        "rms_vestibular_pitch_rad": {
+            "fsm": 0.0289,
+            "cpg": 0.0348
+        },
+        "com_z_p2p_cm": {
+            "fsm": 1.61,
+            "cpg": 2.94
+        }
+    },
+    "spectral_jerk": {
+        "high_freq_attenuation_gt_5hz_db": 6.31,
+        "high_freq_attenuation_gt_10hz_db": 6.83
+    },
+    "foot_clearance": {
+        "peak_knee_flexion_deg": {
+            "fsm": 58.4,
+            "cpg": 57.3
+        }
+    }
+}
